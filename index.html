@@ -59,6 +59,7 @@
   <button class="rng" data-sec="3600">1時間</button>
   <button class="rng" data-sec="86400">24時間</button>
   <button id="btnClear">グラフの記録を消す</button>
+  <button id="btnTotal">流量の累計を 0 に</button>
   <span class="small" id="histInfo"></span>
 </div>
 <div class="graphs" id="graphs"></div>
@@ -72,25 +73,41 @@
 <div id="log"></div>
 <div id="qrBox"><div class="in"><div id="qrImg"></div><div id="qrText" class="small"></div><div style="font-size:16px;margin-top:8px">PC のカメラに向けてください（画面を触ると閉じます）</div></div></div>
 <p class="small">Chrome で開いてください（Samsung インターネットは WebUSB 非対応）。基板のファーム：fw/akita（必要な版は <span id="needFw"></span>）。
-表示している値の換算は仮の式です（TDS・水温・流量・圧力）。灰色の小さい字が基板から届いた生の値です。
-グラフの記録はこのタブレットの中に 24 時間分（10 秒ごとの平均）残ります。流量の累計は基板の起動からの値です（基板をリセットすると 0 に戻ります）。
+換算は同じ基板の以前のファームと同じ式です（配管 3/8″ として。このセンサーでの合わせ込みはまだ）。灰色の小さい字が基板から届いた生の値（ADC 0〜4095）です。
+グラフの記録はこのタブレットの中に 24 時間分（10 秒ごとの平均）残ります。流量の累計もタブレットの中に残ります（「流量の累計を 0 に」で 0 に戻します）。
 一度許可した基板は、ページを開いたとき・USB をつないだとき・通信が切れたとき（15 秒受信なしも含む）に自動で接続し直します（切断ボタンで切ったときを除く）。新しい版が公開されると 1 分以内に自動で読み込み直します。</p>
 <script src="lib/qrcode-generator-1.4.4.js"></script>
 <script>
-const VERSION = '0.1.0';                       // version.json と同じ値にして公開する
-const NEED_FW = '0.1.0';                       // このページが前提とするファームの版（web/fw/akita/manifest.json）
+const VERSION = '0.2.0';                       // version.json と同じ値にして公開する
+const NEED_FW = '0.2.0';                       // このページが前提とするファームの版（web/fw/akita/manifest.json）
 
-// ======== 換算の設定（仮の値。センサーの資料がそろったらここを直して公開する） ========
+// ======== 換算の設定（ここを直して公開すれば、現地のタブレットは 1 分以内に新しい換算になる） ========
+// 式は MizdelPure-Firmware（同じ CM プロ基板）の lib/cmpro/modules/sensor/ThreeInOne.h と同じ。
+// 基板からは電圧 mV が届くので、MCP3208 の生の値（0〜4095）＝mV × 4096 ÷ 3300 に戻してから式に入れる。
 const CONF = {
-  // TDS：基板は段 0〜3（帰還 5.6k と 1k／10k／100k／1M の並列）の電圧 mV を送ってくる。
-  //   使う段＝satMv 未満のうち一番感度の高い段（段 3 から順に見る）。値＝mV ÷ rf[段](kΩ) × k
-  tds: { unit: 'ppm', dec: 0, rf: [0.848, 3.590, 5.303, 5.570], k: 1, satMv: 1500, zeroMv: 3 },
-  // 温度：100kΩ で +3.3V に引き上げ、サーミスタ（NTC、仮に 25℃ で 100kΩ・B=3950）を GND へ、と仮定。openMv 以上は「未接続」
-  temp: { pullupK: 100, r25K: 100, beta: 3950, openMv: 3250 },
-  // 流量：1L あたりのパルス数（仮）
-  flow: { pulsesPerL: 450 },
-  // 圧力：2 点の直線（mv0 → val0、mv1 → val1）。0〜3.3V の入力
-  pres: { unit: 'MPa', dec: 3, mv0: 330, val0: 0, mv1: 2970, val1: 1.0 },
+  // 配管の太さ（センサーごと）：'3/8'（MH-02）または '1/4'（MH-01）。TDS と流量の式が変わる。未確認のため MizdelPure と同じ 3/8″
+  pipe: ['3/8', '3/8', '3/8'],
+  // TDS：生の値が rawLo〜rawHi に入る段のうち、番号の小さい段（倍率の低い段）を使う。
+  //   段ごとの式 ppm＝a×v²＋b×v＋c（v＝生の値）。k＝現場で合わせる倍率（センサーごと）
+  //   どの段も範囲外：段 0 が rawHi 以上なら「上限超え」、それ以外は 0（MizdelPure は 0）
+  tds: {
+    unit: 'ppm', dec: 0, rawLo: 100, rawHi: 1500, k: [1, 1, 1],
+    coef: {
+      '1/4': [[0.007909, 1.4141, 357.958], [0, 0.5192, -18.5847], [0, 0.04826, -1.2852], [0, 0.005465, -0.3315]],
+      '3/8': [[0.006073, -0.8759, 420.1264], [0, 0.3020, -4.5710], [0, 0.02695, -1.5870], [0, 0.002669, -0.9683]],
+    },
+  },
+  // 水温：生の値の折れ線。v＞split なら hi[0]×v＋hi[1]、それ以外は lo[0]×v＋lo[1]（℃）。openRaw 以上は「未接続」（何もつながないと約 4095）
+  temp: { split: 590, hi: [-0.03, 67.66], lo: [-0.09, 102.619], openRaw: 4030 },
+  // 流量：L/min＝(a×Hz＋b)×k。minHz 未満は 0（定格の最小流量より下は羽根車が当てにならないため）
+  //   MH-01（1/4″）：Hz＝36×Q（最小 0.3L/min）。MH-02（3/8″）：Hz＝15×Q−2（最小 0.5L/min）
+  flow: {
+    cal: { '1/4': { a: 1 / 36, b: 0, minHz: 36 * 0.3 }, '3/8': { a: 1 / 15, b: 2 / 15, minHz: 15 * 0.5 - 2 } },
+    k: [1, 1, 1],
+  },
+  // 圧力：MizdelPure と同じ 0.5〜4.5V＝0〜1MPa（145psi）の直線。0 未満は 0。
+  //   注意：CN9・CN10 の入力は 0〜3.3V なので、この式だと 0.7MPa までしか読めない。センサーの型番が分かったら直す
+  pres: { unit: 'MPa', dec: 3, mv0: 500, val0: 0, mv1: 4500, val1: 1.0 },
   names: { s: ['センサー1（J11）', 'センサー2（J3）', 'センサー3（J4）'], p: ['圧力1（CN9）', '圧力2（CN10）'] },
 };
 // ======== ここまで ========
@@ -244,23 +261,47 @@ function checkFw() {
   if (fwSeen && fwSeen !== NEED_FW && !/akita/.test(fwSeen)) hint(`基板のファームの版（v${fwSeen}）が、このページの前提（v${NEED_FW}）と違います。<a href="flash.html">ファーム書き込み</a>から書き込んでください。`);
 }
 // 生の値 → 表示の値（換算は CONF。読めないものは null）
-function tdsOf(arr) {                           // arr＝[段0, 段1, 段2, 段3] の mV
-  const c = CONF.tds;
-  for (let r = 3; r >= 0; r--) {
-    const mv = arr[r];
-    if (mv == null || mv >= c.satMv) continue;
-    return { v: mv < c.zeroMv ? 0 : mv / c.rf[r] * c.k, r, mv, over: false };
+const toRaw = mv => mv == null ? null : mv * 4096 / 3300;   // ファームは 生の値 × 3300 ÷ 4096 で mV にしている
+function tdsOf(arr, i) {                        // arr＝[段0, 段1, 段2, 段3] の mV、i＝センサー 0〜2
+  const c = CONF.tds, raws = arr.map(toRaw), cf = c.coef[CONF.pipe[i]] || c.coef['3/8'];
+  for (let r = 0; r < 4; r++) {
+    const v = raws[r];
+    if (v == null || v <= c.rawLo || v >= c.rawHi) continue;
+    const [a, b, k0] = cf[r];
+    return { v: Math.max(0, (a * v * v + b * v + k0) * c.k[i]), r, raw: v, over: false };
   }
-  const mv = arr[0];
-  return mv == null ? null : { v: mv / c.rf[0] * c.k, r: 0, mv, over: true };   // 段 0 でも飽和：上限超え
+  if (raws[0] == null) return null;
+  return { v: 0, r: null, raw: null, over: raws[0] >= c.rawHi };   // どの段も範囲外
 }
 function tempOf(mv) {
-  const c = CONF.temp;
-  if (mv == null || mv >= c.openMv || mv <= 0) return null;
-  const r = c.pullupK * mv / (3300 - mv);
-  return 1 / (1 / 298.15 + Math.log(r / c.r25K) / c.beta) - 273.15;
+  const c = CONF.temp, v = toRaw(mv);
+  if (v == null || v >= c.openRaw) return null;
+  return v > c.split ? c.hi[0] * v + c.hi[1] : c.lo[0] * v + c.lo[1];
 }
-function presOf(mv) { const c = CONF.pres; return mv == null ? null : c.val0 + (mv - c.mv0) * (c.val1 - c.val0) / (c.mv1 - c.mv0); }
+function flowCal(i) { return CONF.flow.cal[CONF.pipe[i]] || CONF.flow.cal['3/8']; }
+function flowOf(hz, i) {                        // L/min
+  if (hz == null) return null;
+  const c = flowCal(i);
+  return hz >= c.minHz ? (c.a * hz + c.b) * CONF.flow.k[i] : 0;
+}
+function presOf(mv) {
+  const c = CONF.pres;
+  return mv == null ? null : Math.max(0, c.val0 + (mv - c.mv0) * (c.val1 - c.val0) / (c.mv1 - c.mv0));
+}
+// 流量の累計（L）：基板のパルス数の増えた分から足していく。タブレットの中に残す（ページを読み込み直しても続く）
+const TOTAL = LS + 'total_v1';
+let total = [0, 0, 0], lastCnt = [null, null, null];
+try { const t = JSON.parse(localStorage.getItem(TOTAL) || 'null'); if (Array.isArray(t) && t.length === 3) total = t.map(x => +x || 0); } catch (_) {}
+function addTotal(i, hz, cnt) {
+  if (cnt == null) return;
+  const prev = lastCnt[i]; lastCnt[i] = cnt;
+  if (prev == null) return;                     // 接続して最初の 1 行は基準にするだけ
+  const d = cnt >= prev ? cnt - prev : cnt;     // 減った＝基板が起動し直した
+  const c = flowCal(i);
+  if (!d || hz == null || hz < c.minHz) return;
+  total[i] += (c.a * d + c.b * (d / hz)) / 60 * CONF.flow.k[i];   // ∫(a×Hz＋b)dt を パルス数で（ThreeInOne.h と同じ）
+}
+function saveTotal() { try { localStorage.setItem(TOTAL, JSON.stringify(total.map(x => +x.toFixed(4)))); } catch (_) {} }
 function onData(line) {
   const f = {};
   for (const kv of line.slice(5).split(/\s+/)) { const j = kv.indexOf('='); if (j > 0) f[kv.slice(0, j)] = kv.slice(j + 1); }
@@ -271,16 +312,18 @@ function onData(line) {
   $('bt').textContent = vals.bt == null ? '-' : vals.bt.toFixed(1);
   $('rh').textContent = vals.rh == null ? '-' : vals.rh.toFixed(1);
   for (let i = 1; i <= 3; i++) {
-    const td = tdsOf((f['td' + i] || '').split(',').map(num));
+    const td = tdsOf((f['td' + i] || '').split(',').map(num), i - 1);
     const teMv = num(f['te' + i]), te = tempOf(teMv);
     const [hzS, cntS] = (f['fl' + i] || '').split(','), hz = num(hzS), cnt = num(cntS);
-    const lpm = hz == null ? null : hz * 60 / CONF.flow.pulsesPerL;
+    const lpm = flowOf(hz, i - 1);
+    addTotal(i - 1, hz, cnt);
     if (td) vals['d' + i] = td.v;
     if (te != null) vals['w' + i] = te;
     if (lpm != null) vals['q' + i] = lpm;
     $('sv' + i).textContent = td ? (td.over ? '上限超え' : td.v.toFixed(CONF.tds.dec)) : '-';
-    $('ss' + i).textContent = `水温 ${te == null ? '-' : te.toFixed(1)} ℃　流量 ${lpm == null ? '-' : lpm.toFixed(2)} L/min（累計 ${cnt == null ? '-' : (cnt / CONF.flow.pulsesPerL).toFixed(1)} L）`;
-    $('sr' + i).textContent = `生：TDS 段${td ? td.r : '-'} ${td ? td.mv.toFixed(1) : '-'} mV〔${f['td' + i] || '-'}〕　温度 ${f['te' + i] || '-'} mV　流量 ${hzS ?? '-'} Hz・${cntS ?? '-'} 回`;
+    $('ss' + i).textContent = `水温 ${te == null ? '-' : te.toFixed(1)} ℃　流量 ${lpm == null ? '-' : lpm.toFixed(2)} L/min（累計 ${total[i - 1].toFixed(2)} L）`;
+    const rawTd = (f['td' + i] || '').split(',').map(x => { const v = toRaw(num(x)); return v == null ? '-' : Math.round(v); }).join(',');
+    $('sr' + i).textContent = `生：TDS 段${td && td.r != null ? td.r : '-'}〔段0〜3 の生の値 ${rawTd}〕　温度 ${teMv == null ? '-' : Math.round(toRaw(teMv))}（${f['te' + i] || '-'} mV）　流量 ${hzS ?? '-'} Hz・${cntS ?? '-'} 回　配管 ${CONF.pipe[i - 1]}″`;
   }
   for (let i = 1; i <= 2; i++) {
     const mv = num(f['pr' + i]), p = presOf(mv);
@@ -288,7 +331,7 @@ function onData(line) {
     $('pv' + i).textContent = p == null ? '-' : p.toFixed(CONF.pres.dec);
     $('pr' + i).textContent = `生：${f['pr' + i] ?? '-'} mV`;
   }
-  addPoint(vals);
+  addPoint(vals); saveTotal();
   if (ntfy.on && Date.now() - ntfy.lastData >= 10000) { ntfy.lastData = Date.now(); ntfy.q.push(hhmmss() + ' ' + line); }
 }
 async function send(s) {
@@ -356,10 +399,10 @@ async function ntfyFlush() {
 // ---- 画面の部品 ----
 const C3 = ['#1565c0', '#c62828', '#2e7d32'], C2 = ['#6a1b9a', '#ef6c00'];
 const graphs = [
-  { id: 'tds', title: `TDS ${CONF.tds.unit}（仮の換算）`, minSpan: 5, dec: CONF.tds.dec, lines: [1, 2, 3].map(i => ({ key: 'd' + i, color: C3[i - 1], label: CONF.names.s[i - 1] })) },
-  { id: 'wt', title: '水温 ℃（仮の換算）', minSpan: 1, dec: 1, lines: [1, 2, 3].map(i => ({ key: 'w' + i, color: C3[i - 1], label: CONF.names.s[i - 1] })) },
-  { id: 'fl', title: '流量 L/min（仮の換算）', minSpan: 0.5, dec: 2, lines: [1, 2, 3].map(i => ({ key: 'q' + i, color: C3[i - 1], label: CONF.names.s[i - 1] })) },
-  { id: 'pr', title: `圧力 ${CONF.pres.unit}（仮の換算）`, minSpan: 0.02, dec: CONF.pres.dec, lines: [1, 2].map(i => ({ key: 'p' + i, color: C2[i - 1], label: CONF.names.p[i - 1] })) },
+  { id: 'tds', title: `TDS ${CONF.tds.unit}`, minSpan: 5, dec: CONF.tds.dec, lines: [1, 2, 3].map(i => ({ key: 'd' + i, color: C3[i - 1], label: CONF.names.s[i - 1] })) },
+  { id: 'wt', title: '水温 ℃', minSpan: 1, dec: 1, lines: [1, 2, 3].map(i => ({ key: 'w' + i, color: C3[i - 1], label: CONF.names.s[i - 1] })) },
+  { id: 'fl', title: '流量 L/min', minSpan: 0.5, dec: 2, lines: [1, 2, 3].map(i => ({ key: 'q' + i, color: C3[i - 1], label: CONF.names.s[i - 1] })) },
+  { id: 'pr', title: `圧力 ${CONF.pres.unit}`, minSpan: 0.02, dec: CONF.pres.dec, lines: [1, 2].map(i => ({ key: 'p' + i, color: C2[i - 1], label: CONF.names.p[i - 1] })) },
   { id: 'bt', title: '基板の温度 ℃', mini: true, minSpan: 1, dec: 1, lines: [{ key: 'bt', color: '#e65100' }] },
   { id: 'rh', title: '基板の湿度 %RH', mini: true, minSpan: 2, dec: 1, lines: [{ key: 'rh', color: '#00838f' }] },
 ];
@@ -379,9 +422,10 @@ function buildUI() {
 // ---- グラフ用の記録 ----
 // raw：受信した 1 秒ごとの値（メモリのみ、直近 1 時間）。hist：10 秒ごとの平均（localStorage に 24 時間分）。
 // 1 点は [時刻(秒), {bt, rh, d1〜3（TDS）, w1〜3（水温）, q1〜3（流量）, p1〜2（圧力）}]（換算後の値。読めなかった値は入れない）
-const STORE = LS + 'hist_v1', BUCKET = 10, KEEP = 86400;
+const STORE = LS + 'hist_v2', BUCKET = 10, KEEP = 86400;
 let raw = [], hist = [], bucket = null, range = +(localStorage.getItem(LS + 'range') || 600), dirty = false;
 try { hist = JSON.parse(localStorage.getItem(STORE) || '[]'); } catch (_) { hist = []; }
+localStorage.removeItem(LS + 'hist_v1');        // v0.1.0 の仮の換算での記録は使わない
 function num(v) { const x = parseFloat(v); return Number.isFinite(x) ? x : null; }
 function addPoint(vals) {
   const t = Date.now() / 1000, o = {};
@@ -523,6 +567,10 @@ document.querySelectorAll('.rng').forEach(b => b.onclick = () => setRange(+b.dat
 $('btnClear').onclick = () => {
   if (!confirm('タブレットのグラフの記録をすべて消します。よろしいですか？')) return;
   raw = []; hist = []; bucket = null; localStorage.removeItem(STORE); $('histInfo').textContent = ''; drawAll();
+};
+$('btnTotal').onclick = () => {
+  if (!confirm('流量の累計（3 本とも）を 0 にします。よろしいですか？')) return;
+  total = [0, 0, 0]; saveTotal(); log('# 流量の累計を 0 にしました\n');
 };
 $('btnNtfy').onclick = ntfyToggle;
 $('ntfyInfo').onclick = () => { if (ntfy.on) showQR(); };
